@@ -216,5 +216,3 @@ class WorkflowConverter:
                 if link_ids else None
             )
         return result
-
-[executed on device: PC (df15bf46-6718-4cff-97c1-870fe32fc7a9)]

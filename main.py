@@ -24,11 +24,8 @@ from PySide6.QtWidgets import (
 from workflow_converter import WorkflowConverter
 
 
-COMFY_DIR = os.environ.get("COMFYUI_DIR", r"E:\ComfyUI\ComfyUI")
-COMFY_PYTHON = os.environ.get(
-    "COMFYUI_PYTHON",
-    os.path.normpath(os.path.join(COMFY_DIR, "..", "python_embeded", "python.exe"))
-)
+COMFY_DIR = r"E:\ComfyUI\ComfyUI"
+COMFY_PYTHON = r"E:\ComfyUI\python_embeded\python.exe"
 COMFY_URL = "http://127.0.0.1:8188"
 APP_NAME = "Face Swap - Colagem de Rosto"
 IMAGE_FILTER = "Imagens (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.heic *.heif)"
@@ -1551,5 +1548,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-[executed on device: PC (df15bf46-6718-4cff-97c1-870fe32fc7a9)]

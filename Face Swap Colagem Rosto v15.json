@@ -62,11 +62,11 @@
         "image": "clipspace/clipspace-painted-masked-1795973771186.png [input]"
       },
       "widgets_values": [
-        "reference_image.png",
+        "Aranha.jpg",
         "image"
       ],
       "widgets_values_named": {
-        "image": "reference_image.png",
+        "image": "Aranha.jpg",
         "upload": "image"
       }
     },
@@ -125,18 +125,18 @@
         "ver": "1.16.0",
         "Node name for S&R": "LoadImageBatchHEIC",
         "rulz_queue": [
-          "source_face.png"
+          "IMG_3661.JPG"
         ],
         "rulz_spent": false
       },
       "widgets_values": [
-        "source_face.png",
+        "IMG_3661.JPG",
         "image",
         "1 image available",
         null
       ],
       "widgets_values_named": {
-        "image": "source_face.png",
+        "image": "IMG_3661.JPG",
         "upload": "image",
         "queue": "1 image available",
         "clear list": null
@@ -6161,5 +6161,3 @@
   },
   "version": 0.4
 }
-
-[executed on device: PC (df15bf46-6718-4cff-97c1-870fe32fc7a9)]

@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+
+# Build outputs
+build/
+dist/
+*.spec
+*.exe
+_internal/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Generated images, masks, and temporary files
+output/
+outputs/
+input/
+temp/
+tmp/
+*.faceswap_mask.png
+
+# Local ComfyUI data and model files
+models/
+checkpoints/
+loras/
+vae/

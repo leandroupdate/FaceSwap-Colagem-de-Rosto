@@ -12,7 +12,7 @@ from pathlib import Path
 import requests
 from PIL import Image, ImageOps
 
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QPointF, QRectF, QSettings
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QPointF, QRectF, QSettings, QTimer
 from PySide6.QtGui import QPixmap, QImage, QPainter, QPen, QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog,
@@ -416,6 +416,7 @@ class ImagePreviewDialog(QDialog):
 class ComfyWorker(QThread):
     progress = Signal(str)
     photo_progress = Signal(int, int, int, str)
+    photo_started = Signal(int, float)
     photo_completed = Signal(int, str, str, QImage, str)
     completed = Signal(list)
     failed = Signal(str)
@@ -637,10 +638,14 @@ class ComfyWorker(QThread):
                 # O modo 4 ignora o nó e encaminha a imagem original.
                 upscale_node["mode"] = 4
 
+            if not getattr(self, "paste_original_face", True):
+                disable_original_face_paste(workflow)
+
             object_info = requests.get(COMFY_URL + "/object_info", timeout=90).json()
             reference_cache = {}
             for index, job in enumerate(self.source_paths, 1):
                 photo_started = time.perf_counter()
+                self.photo_started.emit(index, photo_started)
                 def elapsed_text():
                     seconds = int(time.perf_counter() - photo_started)
                     minutes, secs = divmod(seconds, 60)
@@ -708,7 +713,7 @@ class ComfyWorker(QThread):
                 }
                 switches = {
                     ("root", 323): 0 if job_use_crop else 1,
-                    ("root", 324): 0 if self.reintegrate else 1,
+                    ("root", 324): 0 if job_use_crop else 1,
                 }
                 megapixel_overrides = {
                     ("root/273", 241): {"resize_type.megapixels": self.total_megapixels},
@@ -721,7 +726,10 @@ class ComfyWorker(QThread):
                     switch_choices=switches
                 )
                 api_prompt = converter.build()
+                validate_full_photo_output(api_prompt, job_use_crop)
 
+                model=getattr(self,"diffusion_model",DEFAULT_DIFFUSION_MODEL)
+                configure_klein_prompt(api_prompt,model,COMFY_DIR)
                 if self.lora_name:
                     if "LoraLoader" not in object_info:
                         raise RuntimeError("O ComfyUI não disponibilizou o nó padrão LoraLoader.")
@@ -807,6 +815,87 @@ class ComfyWorker(QThread):
                 pass
 
 
+import re
+from pathlib import Path
+DEFAULT_DIFFUSION_MODEL = "flux-2-klein-4b-fp8.safetensors"
+
+def normalize_comfy_dir(comfy_dir):
+    root = Path(str(comfy_dir).strip().strip('"')).expanduser()
+    if not (root / "main.py").is_file() and (root / "ComfyUI" / "main.py").is_file():
+        root = root / "ComfyUI"
+    return root.resolve()
+
+def klein_variant(name):
+    import re
+    name = Path(name).name.lower()
+    if "klein" not in name:
+        return None
+    match = re.search(r"(?<![0-9])(4|9)b(?![a-z0-9])", name)
+    return match.group(1) if match else None
+
+def available_klein_models(comfy_dir):
+    root = normalize_comfy_dir(comfy_dir) / "models"
+    found = set()
+    for sub in ("diffusion_models", "unet"):
+        folder = root / sub
+        if folder.is_dir():
+            for file in folder.rglob("*"):
+                if file.is_file() and file.suffix.lower() in (".safetensors", ".ckpt", ".pt", ".pth") and klein_variant(file.name):
+                    found.add(file.relative_to(folder).as_posix())
+    return sorted(found, key=str.casefold)
+
+def klein_encoder(comfy_dir, model):
+    if klein_variant(model) != "4":
+        return "qwen_3_8b_fp8mixed.safetensors"
+    root = normalize_comfy_dir(comfy_dir) / "models"
+    names = ("qwen_3_4b.safetensors", "qwen3_4b_fp8_scaled.safetensors")
+    for name in names:
+        if any((root / folder / name).is_file() for folder in ("text_encoders", "clip")):
+            return name
+    raise ValueError("Modelo Klein 4B selecionado, mas o text encoder Qwen3 4B não foi encontrado.")
+
+def configure_klein_prompt(prompt,model,comfy_dir):
+    variant=klein_variant(model)
+    if not variant:
+        raise ValueError("Selecione Klein 4B ou 9B.")
+    encoder=klein_encoder(comfy_dir,model)
+    root=normalize_comfy_dir(comfy_dir)/"models"
+    if not any((root/folder/encoder).is_file() for folder in ("text_encoders","clip")):
+        raise ValueError("Text Encoder ausente: "+encoder)
+    unets=clips=0
+    for node in prompt.values():
+        inputs=node.get("inputs",{})
+        if node.get("class_type")=="UNETLoader" and klein_variant(inputs.get("unet_name","")):
+            inputs["unet_name"]=model
+            unets+=1
+        if node.get("class_type") in ("CLIPLoader","CLIPLoaderGGUF") and inputs.get("type")=="flux2":
+            # Native loader understands mixed-precision safetensors.
+            node["class_type"]="CLIPLoader"
+            inputs["clip_name"]=encoder
+            inputs["device"]="default"
+            clips+=1
+    if not unets or not clips:
+        raise ValueError("Workflow sem carregador FLUX ou Text Encoder reconhecido.")
+    return prompt
+
+def disable_original_face_paste(workflow):
+    sg = next(g for g in workflow["definitions"]["subgraphs"]
+              if g["id"] == "d45e6e8f-ff41-4b84-ab1c-ea62295e099a")
+    # Route generated image (with optional upscale) to both final output and comparison.
+    for link_id in (440, 463):
+        link = next(l for l in sg["links"] if l["id"] == link_id)
+        if link["origin_id"] != 303:
+            raise RuntimeError("Unexpected face composition graph")
+        link["origin_id"] = 265
+        link["origin_slot"] = 0
+
+def validate_full_photo_output(prompt, use_crop):
+    if not use_crop:
+        return
+    saves=[n for n in prompt.values() if n.get("class_type")=="Image Save"]
+    if not saves or any(prompt.get(n["inputs"]["images"][0],{}).get("class_type")!="Bounded Image Blend" for n in saves):
+        raise RuntimeError("A sa?da com m?scara precisa ser reintegrada na foto inteira.")
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -850,6 +939,11 @@ class MainWindow(QMainWindow):
         self.current_preview_output = None
         self.current_preview_crop = QImage()
         self._build_ui()
+        self.live_photo = None
+        self.live_timer = QTimer(self)
+        self.live_timer.setInterval(200)
+        self.live_timer.timeout.connect(self.refresh_live_elapsed)
+        self.diffusion_model.currentTextChanged.connect(self.on_klein_changed)
         self._load_default_prompt()
         self._set_status("Pronto. Selecione a foto de referência e os rostos.")
 
@@ -904,6 +998,13 @@ class MainWindow(QMainWindow):
         self.config_button.setCheckable(True)
         self.config_button.clicked.connect(lambda: self.show_side_tab(1))
         header.addWidget(self.config_button)
+        self.diffusion_model=QComboBox()
+        self.diffusion_model.addItems(available_klein_models(COMFY_DIR))
+        self.diffusion_model.setMinimumWidth(200)
+        self.diffusion_model.setToolTip("Selecione FLUX.2 Klein 4B ou 9B")
+        self.diffusion_model.setCurrentText(str(self.settings.value("diffusion_model",DEFAULT_DIFFUSION_MODEL)))
+        header.addWidget(QLabel("Modelo FLUX:"))
+        header.addWidget(self.diffusion_model)
         root.addLayout(header)
 
         splitter = QSplitter(Qt.Horizontal)
@@ -993,12 +1094,11 @@ class MainWindow(QMainWindow):
 
         options_group = QGroupBox("Opções do workflow")
         options_layout = QVBoxLayout(options_group)
-        self.crop_check = QCheckBox("Usar recorte da cabeça selecionada (quando houver máscara)")
-        self.crop_check.setChecked(True)
-        self.blend_check = QCheckBox("Reintegrar o resultado na foto inteira")
-        self.blend_check.setChecked(True)
-        options_layout.addWidget(self.crop_check)
-        options_layout.addWidget(self.blend_check)
+        self.paste_face_check = QCheckBox("Colar rosto original")
+        self.paste_face_check.setChecked(self.settings.value("paste_original_face", True, type=bool))
+        self.paste_face_check.setToolTip("Desmarque para manter o rosto gerado pela IA, sem colagem do rosto original.")
+        self.paste_face_check.toggled.connect(
+            lambda checked: self.settings.setValue("paste_original_face", checked))
         mp_row = QHBoxLayout()
         mp_row.addWidget(QLabel("Redimensionamento total (MP)"))
         self.total_mp_spin = QSpinBox()
@@ -1023,6 +1123,7 @@ class MainWindow(QMainWindow):
         self.upscale_check.toggled.connect(
             lambda checked: self.settings.setValue("upscale_enabled", checked)
         )
+        options_layout.addWidget(self.paste_face_check)
         options_layout.addWidget(self.upscale_check)
 
         lora_group = QGroupBox("LoRA (opcional)")
@@ -1068,6 +1169,9 @@ class MainWindow(QMainWindow):
 
         prompt_group = QGroupBox("Prompt positivo")
         prompt_layout = QVBoxLayout(prompt_group)
+        self.defaults_btn=QPushButton("Restaurar padrões")
+        self.defaults_btn.clicked.connect(self.restore_defaults)
+        options_layout.addWidget(self.defaults_btn)
         self.prompt_edit = QTextEdit()
         self.prompt_edit.setMinimumHeight(230)
         self.prompt_edit.setMaximumHeight(320)
@@ -1157,6 +1261,27 @@ class MainWindow(QMainWindow):
         self.rostos_button.setChecked(index == 0)
         self.config_button.setChecked(index == 1)
 
+    def restore_defaults(self):
+        if getattr(self,"worker",None) and self.worker.isRunning(): return
+        if QMessageBox.question(self,"Restaurar padrões","Restaurar os parâmetros de geração? Fotos, pastas e prompt serão preservados.") != QMessageBox.StandardButton.Yes: return
+        self.total_mp_spin.setValue(2)
+        self.face_mp_spin.setValue(1)
+        self.paste_face_check.setChecked(True)
+        self.upscale_check.setChecked(True)
+        self.lora_combo.setCurrentIndex(0)
+        self.diffusion_model.setCurrentText(DEFAULT_DIFFUSION_MODEL)
+        self.settings.sync()
+
+    def refresh_klein_models(self):
+        wanted=self.diffusion_model.currentText() or DEFAULT_DIFFUSION_MODEL
+        self.diffusion_model.clear()
+        self.diffusion_model.addItems(available_klein_models(COMFY_DIR))
+        self.diffusion_model.setCurrentText(wanted)
+
+    def on_klein_changed(self,model):
+        if model: self.settings.setValue("diffusion_model",model)
+        self.lora_combo.setCurrentIndex(0)
+
     def _load_default_prompt(self):
         try:
             with open(resource_path("Face Swap Colagem Rosto v15.json"), "r", encoding="utf-8") as handle:
@@ -1171,6 +1296,35 @@ class MainWindow(QMainWindow):
 
     def _set_status(self, message):
         self.status_label.setText(message)
+        if getattr(self, "live_photo", None) and " | Tempo:" in message:
+            self.live_status = message.split(" | Tempo:", 1)[0]
+            self.refresh_live_elapsed()
+
+    def start_live_elapsed(self, index, started):
+        self.live_photo = (index, started)
+        self.live_percent = 0
+        self.live_status = f"Foto {index} - preparando"
+        self.live_timer.start()
+        self.refresh_live_elapsed()
+
+    def stop_live_elapsed(self):
+        self.live_timer.stop()
+        self.live_photo = None
+
+    def refresh_live_elapsed(self):
+        if not self.live_photo:
+            return
+        index, started = self.live_photo
+        seconds = max(0, int(time.perf_counter() - started))
+        hours, rem = divmod(seconds, 3600)
+        minutes, secs = divmod(rem, 60)
+        duration = f"{hours:02d}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+        self.status_label.setText(f"{self.live_status} | Tempo: {duration}")
+        if 0 < index <= len(self.active_items):
+            item = self.active_items[index - 1]
+            data = item.data(Qt.UserRole)
+            source = data[1] if isinstance(data, (tuple, list)) else data
+            item.setText(f"{Path(source).name} - {self.live_percent}% - {duration}")
 
     def mask_file_for_reference(self, reference_path):
         folder = os.path.join(self.reference_folder or os.path.dirname(reference_path), "Mascaras")
@@ -1390,6 +1544,9 @@ class MainWindow(QMainWindow):
             for source in sorted(person_folder.rglob("*"), key=lambda p: str(p).casefold()):
                 if source.is_file() and source.suffix.lower() in image_exts:
                     jobs.append((reference_path, str(source), person_folder.name, mask_path))
+        if not self.diffusion_model.currentText():
+            QMessageBox.warning(self,"Modelo","Selecione a pasta correta do ComfyUI e um modelo FLUX.")
+            return
         if not jobs:
             details = "Não encontrei fotos nas subpastas com referências correspondentes."
             if missing:
@@ -1457,6 +1614,7 @@ class MainWindow(QMainWindow):
         self.comfy_path_edit.setText(root)
         self.comfy_path_edit.setToolTip(root)
         self.refresh_loras()
+        self.refresh_klein_models()
         self._set_status("Pasta do ComfyUI atualizada. Se outro servidor estiver aberto na porta 8188, feche-o antes de processar.")
 
     def select_output_dir(self):
@@ -1561,10 +1719,10 @@ class MainWindow(QMainWindow):
         # O recorte manual só é aplicado no modo de referência única.
         if self.folder_batch_mode:
             any_reference_mask = any(len(job) >= 4 and job[3] and os.path.isfile(job[3]) for job in jobs)
-            use_crop = self.crop_check.isChecked() and any_reference_mask
+            use_crop = any_reference_mask
         else:
-            use_crop = self.crop_check.isChecked() and self.canvas.has_selection()
-        if self.crop_check.isChecked() and not use_crop:
+            use_crop = self.canvas.has_selection()
+        if not use_crop:
             self._set_status("Nenhuma máscara salva/selecionada: será usada a foto inteira como referência.")
 
         temp_dir = tempfile.mkdtemp(prefix="faceswap_app_")
@@ -1575,16 +1733,19 @@ class MainWindow(QMainWindow):
             base_for_worker = self.base_preview_path
             self.worker = ComfyWorker(
                 base_for_worker, masked_path, jobs, self.output_dir,
-                use_crop, self.blend_check.isChecked(),
+                use_crop, True,
                 self.prompt_edit.toPlainText().strip(), temp_dir,
                 self.total_mp_spin.value(), self.face_mp_spin.value(),
                 self.lora_combo.currentData() or None,
                 self.upscale_check.isChecked(), self
             )
+            self.worker.paste_original_face = self.paste_face_check.isChecked()
+            self.worker.diffusion_model=self.diffusion_model.currentText() or DEFAULT_DIFFUSION_MODEL
             if reprocess:
                 self.worker.replace_target = self.active_items[0].data(Qt.UserRole + 1)
             self.set_queue_busy(True)
             self.worker.progress.connect(self._set_status)
+            self.worker.photo_started.connect(self.start_live_elapsed)
             self.worker.photo_progress.connect(self.update_photo_progress)
             self.worker.photo_completed.connect(self.photo_processing_completed)
             self.worker.completed.connect(self.processing_completed)
@@ -1613,6 +1774,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Erro", str(exc))
 
     def update_photo_progress(self, index, total, percent, message):
+        self.live_percent = percent
+        if percent >= 100:
+            self.stop_live_elapsed()
         self.progress.setRange(0, 100)
         self.progress.setValue(max(0, min(100, percent)))
         self.progress.setFormat(f"Foto {index}/{total}: %p%")
@@ -1625,6 +1789,7 @@ class MainWindow(QMainWindow):
             item.setText(f"⏳ {Path(source_path).name} — {percent}% — {timer_text}")
 
     def photo_processing_completed(self, index, source_path, output_path, crop_image, duration):
+        self.stop_live_elapsed()
         if 0 <= index < len(self.active_items):
             item = self.active_items[index]
             label = f"✓ {Path(source_path).name} — {duration}"
@@ -1664,6 +1829,7 @@ class MainWindow(QMainWindow):
         self.pending_reprocess.clear()
 
     def advance_reprocess_queue(self):
+        self.stop_live_elapsed()
         # QThread.finished occurs after worker cleanup, not merely after the result signal.
         if self.batch_error:
             self.clear_pending_reprocess()
@@ -1688,6 +1854,7 @@ class MainWindow(QMainWindow):
         self.processing_started_at = None
 
     def processing_failed(self, message):
+        self.stop_live_elapsed()
         self.batch_error = True
         for item in self.active_items:
             if item.data(Qt.UserRole + 1) and item.data(Qt.UserRole + 3):

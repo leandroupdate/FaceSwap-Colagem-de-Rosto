@@ -1,10 +1,11 @@
-﻿__pycache__/
-*.py[cod]
+__pycache__/
+*.pyc
 .venv/
 venv/
 build/
 dist/
-*.spec
-.env
-output/
+*.exe
 *.log
+.env
+*.safetensors
+*.pth

@@ -18,19 +18,33 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog,
     QListWidget, QListWidgetItem, QVBoxLayout, QHBoxLayout, QGridLayout,
     QGroupBox, QSlider, QCheckBox, QProgressBar, QMessageBox, QSplitter,
-    QSizePolicy, QFrame, QTextEdit, QDialog, QSpinBox, QTabWidget, QComboBox
+    QSizePolicy, QFrame, QTextEdit, QDialog, QSpinBox, QTabWidget, QComboBox, QLineEdit, QScrollArea
 )
 
 from workflow_converter import WorkflowConverter
 
 
-COMFY_DIR = r"E:\ComfyUI\ComfyUI"
+DEFAULT_COMFY_DIR = r"E:\ComfyUI\ComfyUI"
+COMFY_DIR = DEFAULT_COMFY_DIR
 COMFY_PYTHON = r"E:\ComfyUI\python_embeded\python.exe"
 COMFY_URL = "http://127.0.0.1:8188"
 APP_NAME = "Face Swap - Colagem de Rosto"
 IMAGE_FILTER = "Imagens (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.heic *.heif)"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
+
+def resolve_comfy_installation(folder):
+    root = Path(folder).expanduser()
+    if not (root / "main.py").is_file() and (root / "ComfyUI" / "main.py").is_file():
+        root = root / "ComfyUI"
+    if not (root / "main.py").is_file():
+        raise ValueError("Selecione a pasta do ComfyUI que contém main.py.")
+    for base in (root, root.parent):
+        for relative in ("python_embeded/python.exe", "python_embedded/python.exe", "venv/Scripts/python.exe", ".venv/Scripts/python.exe"):
+            candidate = base / relative
+            if candidate.is_file():
+                return str(root.resolve()), str(candidate.resolve())
+    raise ValueError("Python do ComfyUI não encontrado. Verifique a instalação portátil ou o ambiente virtual.")
 
 def resource_path(name):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -423,6 +437,9 @@ class ComfyWorker(QThread):
         self.face_megapixels = int(face_megapixels)
         self.lora_name = lora_name or None
         self.upscale_enabled = bool(upscale_enabled)
+        self.uploaded_files = set()
+        self.preview_files = set()
+        self.replace_target = None
 
     def _server_ready(self):
         try:
@@ -434,13 +451,16 @@ class ComfyWorker(QThread):
     def _ensure_comfyui(self):
         if self._server_ready():
             return
-        if not os.path.isfile(COMFY_PYTHON) or not os.path.isdir(COMFY_DIR):
-            raise RuntimeError("Não encontrei a instalação do ComfyUI em E:\\ComfyUI.")
+        if not os.path.isfile(COMFY_PYTHON) or not os.path.isfile(os.path.join(COMFY_DIR, "main.py")):
+            raise RuntimeError("Configure uma instalação válida do ComfyUI na aba Config.")
         log_path = os.path.join(COMFY_DIR, "user", "faceswap_app_comfyui.log")
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
         with open(log_path, "a", encoding="utf-8", errors="replace") as log_file:
+            args = [COMFY_PYTHON, "-s", "main.py", "--listen", "127.0.0.1", "--port", "8188"]
+            if Path(COMFY_PYTHON).parent.name in ("python_embeded", "python_embedded"):
+                args.append("--windows-standalone-build")
             subprocess.Popen(
-                [COMFY_PYTHON, "-s", "main.py", "--windows-standalone-build", "--listen", "127.0.0.1", "--port", "8188"],
+                args,
                 cwd=COMFY_DIR, stdin=subprocess.DEVNULL, stdout=log_file,
                 stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW,
                 close_fds=True
@@ -451,7 +471,7 @@ class ComfyWorker(QThread):
             if self._server_ready():
                 return
             time.sleep(2)
-        raise RuntimeError("O ComfyUI não respondeu na porta 8188 após 5 minutos. Verifique o log em E:\\ComfyUI\\ComfyUI\\user.")
+        raise RuntimeError(f"O ComfyUI não respondeu na porta 8188. Verifique o log em {log_path}.")
 
     def _upload(self, path, label):
         safe_name = f"faceswap_{label}_{uuid.uuid4().hex[:10]}{Path(path).suffix.lower()}"
@@ -467,7 +487,9 @@ class ComfyWorker(QThread):
         data = response.json()
         name = data.get("name") or safe_name
         subfolder = data.get("subfolder") or ""
-        return f"{subfolder}/{name}" if subfolder else name
+        relative = f"{subfolder}/{name}" if subfolder else name
+        self.uploaded_files.add(relative)
+        return relative
 
     def _submit_and_wait(self, prompt, progress_callback=None):
         body = {"prompt": prompt, "client_id": str(uuid.uuid4())}
@@ -507,6 +529,8 @@ class ComfyWorker(QThread):
         if not images:
             return None
         image_info = images[0]
+        if image_info.get("type") == "temp":
+            self.preview_files.add((image_info.get("subfolder", ""), image_info.get("filename", "")))
         response = requests.get(
             COMFY_URL + "/view",
             params={
@@ -520,6 +544,25 @@ class ComfyWorker(QThread):
         with open(destination, "wb") as handle:
             handle.write(response.content)
         return destination
+
+    def _cleanup_owned_file(self, kind, relative):
+        # Never delete arbitrary paths or files belonging to another application.
+        try:
+            base = (Path(COMFY_DIR) / kind).resolve()
+            path = (base / relative).resolve()
+            if not path.is_relative_to(base) or not path.is_file():
+                return
+            if kind == "input" and not path.name.startswith("faceswap_"):
+                return
+            path.unlink()
+        except OSError as exc:
+            self.progress.emit(f"Aviso de limpeza: {exc}")
+
+    def _cleanup_previews(self):
+        for folder, name in self.preview_files:
+            if name:
+                self._cleanup_owned_file("temp", os.path.join(folder, name))
+        self.preview_files.clear()
 
     def _latest_output(self, started, output_dir):
         candidates = []
@@ -538,7 +581,9 @@ class ComfyWorker(QThread):
         # Usa o nome-base da imagem original e força a saída para JPEG.
         output_dir = output_dir or self.output_dir
         os.makedirs(output_dir, exist_ok=True)
-        target = os.path.join(output_dir, Path(source_path).stem + ".jpg")
+        target = self.replace_target or os.path.join(output_dir, Path(source_path).stem + ".jpg")
+        output_dir = os.path.dirname(target)
+        os.makedirs(output_dir, exist_ok=True)
         fd, temporary = tempfile.mkstemp(
             prefix="faceswap_jpeg_", suffix=".jpg", dir=output_dir
         )
@@ -652,11 +697,14 @@ class ComfyWorker(QThread):
                     )
                 source_name = self._upload(upload_source, f"rosto{index}")
 
+                # Each execution writes into a private staging folder, never the final folder.
+                staging = os.path.join(self.temp_dir, f"result_{index}")
+                os.makedirs(staging, exist_ok=True)
                 overrides = {
                     ("root", 266): {"image": base_name},
                     ("root", 269): {"image": source_name},
                     ("root", 273): {"text": self.positive_prompt},
-                    ("root", 314): {"output_path": job_output_dir},
+                    ("root", 314): {"output_path": staging},
                 }
                 switches = {
                     ("root", 323): 0 if job_use_crop else 1,
@@ -711,6 +759,11 @@ class ComfyWorker(QThread):
                         "class_type": "PreviewImage",
                         "inputs": {"images": [crop_api_node, 0]},
                     }
+                import secrets
+                for node in api_prompt.values():
+                    for key in ("seed", "noise_seed"):
+                        if isinstance(node.get("inputs", {}).get(key), int):
+                            node["inputs"][key] = secrets.randbits(48)
                 started = time.time()
                 self.photo_progress.emit(index, total, 20, f"Enviado ao ComfyUI. Iniciando processamento... | Tempo: {elapsed_text()}")
                 self.progress.emit(f"Foto {index} de {total} — processando: {Path(source_path).name} | Tempo: {elapsed_text()}")
@@ -725,13 +778,17 @@ class ComfyWorker(QThread):
                         crop_preview_image = QImage(crop_preview_path)
                 except Exception as preview_error:
                     self.progress.emit(f"Aviso: não foi possível carregar o recorte de comparação: {preview_error}")
-                output = self._latest_output(started, job_output_dir)
+                output = self._latest_output(started, staging)
                 if not output:
                     raise RuntimeError(
                         "O ComfyUI terminou, mas não encontrei a imagem salva em:\n" + self.output_dir
                     )
                 output = self._save_as_original_jpeg(output, source_path, job_output_dir)
                 outputs.append(output)
+                self._cleanup_owned_file("input", source_name)
+                self.uploaded_files.discard(source_name)
+                self._cleanup_previews()
+                shutil.rmtree(staging, ignore_errors=True)
                 duration = elapsed_text()
                 self.photo_progress.emit(index, total, 100, f"Concluída: {Path(output).name} | Tempo desta foto: {duration}")
                 self.photo_completed.emit(index - 1, source_path, output, crop_preview_image, duration)
@@ -742,6 +799,9 @@ class ComfyWorker(QThread):
             self.failed.emit(str(exc))
         finally:
             try:
+                for relative in self.uploaded_files:
+                    self._cleanup_owned_file("input", relative)
+                self._cleanup_previews()
                 shutil.rmtree(self.temp_dir, ignore_errors=True)
             except Exception:
                 pass
@@ -763,12 +823,29 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.processing_started_at = None
         self.settings = QSettings("FaceSwapApp", "FaceSwapColagemRosto")
+        global COMFY_DIR, COMFY_PYTHON
+        self.comfy_dir = str(self.settings.value("comfy_dir", DEFAULT_COMFY_DIR))
+        try:
+            COMFY_DIR, COMFY_PYTHON = resolve_comfy_installation(self.comfy_dir)
+            self.comfy_dir = COMFY_DIR
+        except ValueError:
+            COMFY_DIR = self.comfy_dir
+            COMFY_PYTHON = ""
         self.output_dir = self.settings.value(
             "last_output_dir", os.path.join(COMFY_DIR, "output", "FaceSwapApp")
         )
         if not os.path.isdir(self.output_dir):
             self.output_dir = os.path.join(COMFY_DIR, "output", "FaceSwapApp")
         self.last_outputs = []
+        self.active_items = []
+        self.pending_reprocess = []
+        self.batch_busy = False
+        self.batch_error = False
+        self.batch_count = 0
+        self.batch_reprocessed = 0
+        self.batch_started = None
+        self.reprocess_mode = False
+        self.reference_temp = tempfile.TemporaryDirectory(prefix="faceswap_reference_")
         self.current_preview_source = None
         self.current_preview_output = None
         self.current_preview_crop = QImage()
@@ -912,6 +989,7 @@ class MainWindow(QMainWindow):
         self.source_list = QListWidget()
         self.source_list.setMinimumHeight(105)
         source_layout.addWidget(self.source_list)
+        self.source_list.currentItemChanged.connect(self.select_result)
 
         options_group = QGroupBox("Opções do workflow")
         options_layout = QVBoxLayout(options_group)
@@ -951,22 +1029,7 @@ class MainWindow(QMainWindow):
         lora_layout = QVBoxLayout(lora_group)
         self.lora_combo = QComboBox()
         self.lora_combo.setMinimumWidth(250)
-        self.lora_combo.addItem("Nenhuma LoRA", "")
-        lora_dir = os.path.join(COMFY_DIR, "models", "loras")
-        available_loras = []
-        if os.path.isdir(lora_dir):
-            for root_dir, _, filenames in os.walk(lora_dir):
-                for filename in filenames:
-                    if Path(filename).suffix.lower() in (".safetensors", ".pt", ".ckpt"):
-                        full_path = os.path.join(root_dir, filename)
-                        relative_path = os.path.relpath(full_path, lora_dir).replace(os.sep, "/")
-                        available_loras.append((relative_path, relative_path))
-        for label, value in sorted(available_loras, key=lambda item: item[0].casefold()):
-            self.lora_combo.addItem(label, value)
-        saved_lora = self.settings.value("lora_name", "")
-        saved_index = self.lora_combo.findData(saved_lora)
-        if saved_index >= 0:
-            self.lora_combo.setCurrentIndex(saved_index)
+        self.refresh_loras(self.settings.value("lora_name", ""))
         self.lora_combo.currentIndexChanged.connect(
             lambda _index: self.settings.setValue("lora_name", self.lora_combo.currentData() or "")
         )
@@ -981,6 +1044,16 @@ class MainWindow(QMainWindow):
         settings_layout.setContentsMargins(4, 4, 4, 4)
         settings_layout.addWidget(options_group)
         settings_layout.addWidget(lora_group)
+        comfy_group = QGroupBox("Pasta do ComfyUI")
+        comfy_layout = QHBoxLayout(comfy_group)
+        self.comfy_path_edit = QLineEdit(self.comfy_dir)
+        self.comfy_path_edit.setReadOnly(True)
+        self.comfy_path_edit.setToolTip(self.comfy_dir)
+        self.comfy_browse = QPushButton("Selecionar...")
+        self.comfy_browse.clicked.connect(self.select_comfy_dir)
+        comfy_layout.addWidget(self.comfy_path_edit, 1)
+        comfy_layout.addWidget(self.comfy_browse)
+        settings_layout.addWidget(comfy_group)
 
         output_group = QGroupBox("Pasta de saída")
         output_layout = QHBoxLayout(output_group)
@@ -1004,7 +1077,10 @@ class MainWindow(QMainWindow):
 
         self.side_tabs = QTabWidget()
         self.side_tabs.addTab(source_group, "Rostos")
-        self.side_tabs.addTab(settings_panel, "Config.")
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setWidget(settings_panel)
+        self.side_tabs.addTab(settings_scroll, "Config.")
         self.side_tabs.tabBar().hide()
         self.side_tabs.setMinimumWidth(330)
         left_layout.addWidget(self.side_tabs, 1)
@@ -1025,6 +1101,10 @@ class MainWindow(QMainWindow):
         self.open_output_button = QPushButton("Abrir pasta de saída")
         self.open_output_button.clicked.connect(self.open_output_dir)
         preview_layout.addWidget(self.open_output_button)
+        self.reprocess_button = QPushButton("Reprocessar esta foto")
+        self.reprocess_button.setEnabled(False)
+        self.reprocess_button.clicked.connect(self.reprocess_selected)
+        preview_layout.addWidget(self.reprocess_button)
         right_layout.addWidget(preview_group, 1)
 
         splitter.addWidget(left)
@@ -1137,7 +1217,7 @@ class MainWindow(QMainWindow):
             return
         self.source_list.clear()
         try:
-            preview_path = convert_heic_to_png(path)
+            preview_path = convert_heic_to_png(path, os.path.join(self.reference_temp.name, uuid.uuid4().hex + ".png"))
             self.reference_folder = None
             self.reference_list.clear()
             self.reference_paths = [path]
@@ -1189,7 +1269,7 @@ class MainWindow(QMainWindow):
             return
         path = current.data(Qt.UserRole)
         try:
-            preview_path = convert_heic_to_png(path)
+            preview_path = convert_heic_to_png(path, os.path.join(self.reference_temp.name, uuid.uuid4().hex + ".png"))
             mask_path = self.mask_file_for_reference(path)
             legacy_mask_path = path + ".faceswap_mask.png"
             if not os.path.isfile(mask_path) and os.path.isfile(legacy_mask_path):
@@ -1343,6 +1423,42 @@ class MainWindow(QMainWindow):
     def clear_sources(self):
         self.source_list.clear()
 
+    def refresh_loras(self, preferred=None):
+        selected = preferred if preferred is not None else self.lora_combo.currentData()
+        base = Path(COMFY_DIR) / "models" / "loras"
+        names = sorted((str(x.relative_to(base)).replace(os.sep, "/") for x in base.rglob("*") if x.is_file() and x.suffix.lower() in (".safetensors", ".pt", ".ckpt")), key=str.casefold) if base.is_dir() else []
+        self.lora_combo.blockSignals(True)
+        self.lora_combo.clear()
+        self.lora_combo.addItem("Nenhuma LoRA", "")
+        for name in names:
+            self.lora_combo.addItem(name, name)
+        idx = self.lora_combo.findData(selected or "")
+        self.lora_combo.setCurrentIndex(max(0, idx))
+        self.lora_combo.blockSignals(False)
+        self.settings.setValue("lora_name", self.lora_combo.currentData() or "")
+
+    def select_comfy_dir(self):
+        global COMFY_DIR, COMFY_PYTHON
+        if self.worker and self.worker.isRunning():
+            QMessageBox.warning(self, "ComfyUI", "Finalize o processamento antes de mudar a pasta.")
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Selecionar pasta do ComfyUI", self.comfy_dir)
+        if not folder:
+            return
+        try:
+            root, python = resolve_comfy_installation(folder)
+        except ValueError as exc:
+            QMessageBox.warning(self, "ComfyUI", str(exc))
+            return
+        COMFY_DIR, COMFY_PYTHON = root, python
+        self.comfy_dir = root
+        self.settings.setValue("comfy_dir", root)
+        self.settings.sync()
+        self.comfy_path_edit.setText(root)
+        self.comfy_path_edit.setToolTip(root)
+        self.refresh_loras()
+        self._set_status("Pasta do ComfyUI atualizada. Se outro servidor estiver aberto na porta 8188, feche-o antes de processar.")
+
     def select_output_dir(self):
         path = QFileDialog.getExistingDirectory(self, "Selecionar pasta de saída", self.output_dir)
         if path:
@@ -1357,8 +1473,68 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Pasta de saída", str(exc))
 
-    def start_processing(self):
+    def select_result(self, item=None, previous=None):
+        if not hasattr(self, "reprocess_button"):
+            return
+        output = item.data(Qt.UserRole + 1) if item else None
+        valid = bool(output and os.path.isfile(output))
+        busy = bool(self.worker and self.worker.isRunning())
+        self.update_reprocess_button()
+        if valid:
+            crop = QImage()
+            payload = item.data(Qt.UserRole + 2)
+            if payload:
+                crop.loadFromData(payload, "PNG")
+            self.show_preview(output, crop_image=crop)
+        else:
+            self.current_preview_output = None
+            self.current_preview_crop = QImage()
+            self.preview.clear()
+            self.preview.setText("Esta foto ainda não possui resultado.")
+
+    def update_reprocess_button(self):
+        item = self.source_list.currentItem()
+        output = item.data(Qt.UserRole + 1) if item else None
+        valid = bool(output and os.path.isfile(output))
+        queued = item is not None and any(x is item for x in self.pending_reprocess)
+        active = self.batch_busy and self.reprocess_mode and any(x is item for x in self.active_items)
+        self.reprocess_button.setText("Remover da fila" if queued else ("Reprocessar no final" if self.batch_busy else "Reprocessar esta foto"))
+        self.reprocess_button.setEnabled(valid and not active)
+
+    def reprocess_selected(self):
+        item = self.source_list.currentItem()
+        if item is None or not item.data(Qt.UserRole + 1):
+            return
+        if self.batch_busy:
+            if self.reprocess_mode and any(x is item for x in self.active_items):
+                return
+            if any(x is item for x in self.pending_reprocess):
+                self.pending_reprocess = [x for x in self.pending_reprocess if x is not item]
+                item.setText(item.data(Qt.UserRole + 3) or item.text())
+            else:
+                item.setData(Qt.UserRole + 3, item.text())
+                self.pending_reprocess.append(item)
+                data = item.data(Qt.UserRole)
+                source = data[1] if isinstance(data, (tuple, list)) else data
+                item.setText(f"↻ {Path(source).name} — reprocessar no final")
+            self.update_reprocess_button()
+            return
+        self.start_processing(reprocess=True)
+
+    def set_queue_busy(self, busy):
+        self.batch_busy = busy
+        for widget in (self.add_sources_button, self.add_folder_button,
+                       self.remove_source_button, self.clear_sources_button,
+                       self.edit_references_button, self.base_folder_button,
+                       self.output_button, self.comfy_browse, self.run_button,
+                       self.base_button):
+            widget.setEnabled(not busy)
+        self.update_reprocess_button()
+
+    def start_processing(self, checked=False, reprocess=False, queued_item=None):
         if self.worker and self.worker.isRunning():
+            return
+        if queued_item is None and self.batch_busy:
             return
         if self.folder_batch_mode:
             if not self.reference_folder or not os.path.isdir(self.reference_folder):
@@ -1367,9 +1543,13 @@ class MainWindow(QMainWindow):
         elif not self.base_original_path or not self.base_preview_path:
             QMessageBox.warning(self, "Foto de referência", "Selecione a foto de referência primeiro.")
             return
+        self.reprocess_mode = reprocess
+        self.active_items = [queued_item if queued_item is not None else self.source_list.currentItem()] if reprocess else [self.source_list.item(i) for i in range(self.source_list.count())]
         jobs = []
-        for i in range(self.source_list.count()):
-            value = self.source_list.item(i).data(Qt.UserRole)
+        for item in self.active_items:
+            if item is None:
+                continue
+            value = item.data(Qt.UserRole)
             if isinstance(value, (tuple, list)) and len(value) >= 3:
                 jobs.append(tuple(value))
             else:
@@ -1401,11 +1581,15 @@ class MainWindow(QMainWindow):
                 self.lora_combo.currentData() or None,
                 self.upscale_check.isChecked(), self
             )
+            if reprocess:
+                self.worker.replace_target = self.active_items[0].data(Qt.UserRole + 1)
+            self.set_queue_busy(True)
             self.worker.progress.connect(self._set_status)
             self.worker.photo_progress.connect(self.update_photo_progress)
             self.worker.photo_completed.connect(self.photo_processing_completed)
             self.worker.completed.connect(self.processing_completed)
             self.worker.failed.connect(self.processing_failed)
+            self.worker.finished.connect(self.advance_reprocess_queue)
             self.run_button.setEnabled(False)
             self.base_button.setEnabled(False)
             self.add_sources_button.setEnabled(False)
@@ -1415,9 +1599,17 @@ class MainWindow(QMainWindow):
             self.settings.setValue("last_output_dir", self.output_dir)
             self.connection_label.setText("ComfyUI: conectando...")
             self.processing_started_at = time.perf_counter()
+            if queued_item is None:
+                self.batch_error = False
+                self.batch_count = 0
+                self.batch_reprocessed = 0
+                self.batch_started = self.processing_started_at
             self.worker.start()
         except Exception as exc:
             shutil.rmtree(temp_dir, ignore_errors=True)
+            self.batch_error = True
+            self.clear_pending_reprocess()
+            self.set_queue_busy(False)
             QMessageBox.critical(self, "Erro", str(exc))
 
     def update_photo_progress(self, index, total, percent, message):
@@ -1425,63 +1617,85 @@ class MainWindow(QMainWindow):
         self.progress.setValue(max(0, min(100, percent)))
         self.progress.setFormat(f"Foto {index}/{total}: %p%")
         self._set_status(message)
-        if index > 0 and self.source_list.count() >= index:
-            item = self.source_list.item(index - 1)
+        if 0 < index <= len(self.active_items):
+            item = self.active_items[index - 1]
             data = item.data(Qt.UserRole)
             source_path = data[1] if isinstance(data, (tuple, list)) else data
             timer_text = message.split("Tempo:", 1)[1].strip() if "Tempo:" in message else "calculando..."
             item.setText(f"⏳ {Path(source_path).name} — {percent}% — {timer_text}")
 
     def photo_processing_completed(self, index, source_path, output_path, crop_image, duration):
-        if 0 <= index < self.source_list.count():
-            self.source_list.item(index).setText(f"✓ {Path(source_path).name} — {duration}")
-        self.last_outputs.append(output_path)
-        self.show_preview(output_path, crop_image=crop_image)
+        if 0 <= index < len(self.active_items):
+            item = self.active_items[index]
+            label = f"✓ {Path(source_path).name} — {duration}"
+            item.setData(Qt.UserRole + 3, label)
+            item.setText(label if not any(x is item for x in self.pending_reprocess) else f"↻ {Path(source_path).name} — reprocessar no final")
+            item.setData(Qt.UserRole + 1, output_path)
+            from PySide6.QtCore import QByteArray, QBuffer, QIODevice
+            payload = QByteArray()
+            if not crop_image.isNull():
+                bounded = crop_image.scaled(1024, 1024, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                buffer = QBuffer(payload)
+                buffer.open(QIODevice.WriteOnly)
+                bounded.save(buffer, "PNG")
+                buffer.close()
+            item.setData(Qt.UserRole + 2, payload)
+            if self.source_list.currentItem() is None:
+                self.source_list.setCurrentItem(item)
+            if self.source_list.currentItem() == item:
+                self.show_preview(output_path, crop_image=crop_image)
+        if output_path not in self.last_outputs:
+            self.last_outputs.append(output_path)
+        self.update_reprocess_button()
         self._set_status(f"Foto {index + 1} finalizada: {Path(output_path).name} | Tempo: {duration}")
 
     def processing_completed(self, paths):
-        self.last_outputs = paths
-        elapsed = (
-            time.perf_counter() - self.processing_started_at
-            if self.processing_started_at is not None else 0
-        )
-        total_seconds = int(elapsed)
-        hours, remainder = divmod(total_seconds, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        if hours:
-            total_duration = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        self.last_outputs = list(dict.fromkeys(self.last_outputs + paths))
+        if self.reprocess_mode:
+            self.batch_reprocessed += len(paths)
         else:
-            total_duration = f"{minutes:02d}:{seconds:02d}"
+            self.batch_count += len(paths)
 
-        self.progress.setRange(0, 100)
+    def clear_pending_reprocess(self):
+        for item in self.pending_reprocess:
+            label = item.data(Qt.UserRole + 3)
+            if label:
+                item.setText(label)
+        self.pending_reprocess.clear()
+
+    def advance_reprocess_queue(self):
+        # QThread.finished occurs after worker cleanup, not merely after the result signal.
+        if self.batch_error:
+            self.clear_pending_reprocess()
+            self.active_items = []
+            self.set_queue_busy(False)
+            return
+        if self.pending_reprocess:
+            item = self.pending_reprocess.pop(0)
+            self._set_status(f"Reprocessando foto marcada. Restantes: {len(self.pending_reprocess)}")
+            self.start_processing(reprocess=True, queued_item=item)
+            return
+        elapsed = int(time.perf_counter() - self.batch_started) if self.batch_started else 0
+        hours, remainder = divmod(elapsed, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        duration = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
         self.progress.setValue(100)
         self.progress.setFormat("Todas as fotos concluídas")
-        self.run_button.setEnabled(True)
-        self.base_button.setEnabled(True)
-        self.add_sources_button.setEnabled(True)
         self.connection_label.setText("ComfyUI: conectado")
-        completion_message = (
-            f"Concluído. {len(paths)} foto(s) processada(s) e salva(s). "
-            f"Tempo total: {total_duration}."
-        )
-        self._set_status(completion_message)
-        QMessageBox.information(
-            self,
-            "Processamento concluído",
-            f"{len(paths)} foto(s) processada(s) e salva(s).\n\n"
-            f"Tempo total do processo: {total_duration}"
-        )
+        self.active_items = []
+        self.set_queue_busy(False)
+        self._set_status(f"Concluído: {self.batch_count} fotos, {self.batch_reprocessed} reprocessadas. Tempo total: {duration}.")
         self.processing_started_at = None
 
     def processing_failed(self, message):
-        self.progress.setRange(0, 100)
+        self.batch_error = True
+        for item in self.active_items:
+            if item.data(Qt.UserRole + 1) and item.data(Qt.UserRole + 3):
+                item.setText(item.data(Qt.UserRole + 3))
         self.progress.setValue(0)
         self.progress.setFormat("Processamento interrompido")
-        self.run_button.setEnabled(True)
-        self.base_button.setEnabled(True)
-        self.add_sources_button.setEnabled(True)
         self.connection_label.setText("ComfyUI: verificar conexão")
-        self._set_status("O processamento encontrou um erro.")
+        self._set_status("O processamento encontrou um erro. Os resultados anteriores foram preservados.")
         QMessageBox.critical(self, "Erro no processamento", message)
 
     def show_preview(self, path, source_path=None, crop_image=None):
@@ -1530,6 +1744,14 @@ class MainWindow(QMainWindow):
         dialog = ImagePreviewDialog(result, self.current_preview_crop, self)
         dialog.showMaximized()
         dialog.exec()
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            self._set_status("Aguarde a conclusão da foto atual antes de fechar.")
+            event.ignore()
+            return
+        self.reference_temp.cleanup()
+        event.accept()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
